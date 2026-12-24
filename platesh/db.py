@@ -167,6 +167,14 @@ class Database:
         )
         return [_row_to_invoice(r) for r in rows]
 
+    async def pending_sbp(self) -> list[Invoice]:
+        rows = await self._fetch(
+            "SELECT * FROM invoices WHERE method = 'sbp' AND status = ? AND external_id IS NOT NULL"
+            " ORDER BY created_at",
+            PENDING,
+        )
+        return [_row_to_invoice(r) for r in rows]
+
     async def list_invoices(
         self,
         *,
