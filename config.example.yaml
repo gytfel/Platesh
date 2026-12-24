@@ -17,7 +17,7 @@ database: data/platesh.db
 # ВАЖНО: нажми /start в каждом боте, иначе бот не сможет тебе написать.
 admins: [123456789]
 
-# HTTP API для своих бэкендов/ботов и приём вебхуков CryptoBot.
+# HTTP API для своих бэкендов/ботов и приём вебхуков CryptoBot и Platega.
 server:
   enabled: true
   host: 0.0.0.0
@@ -42,6 +42,19 @@ cryptobot:
   expires_in: 3600        # сколько секунд счёт можно оплатить
   poll_interval: 10       # как часто проверять оплату (сек). 0 — только вебхук
 
+# Platega (СБП / QR). Ключи берутся в личном кабинете Platega.
+# Вебхук (необязателен при poll_interval > 0): POST http(s)://ДОМЕН:ПОРТ/webhooks/platega
+platega:
+  merchant_id: ${PLATEGA_MERCHANT_ID:-}
+  secret: ${PLATEGA_SECRET:-}
+  currency: RUB
+  payment_method: 2       # 2 = СБП (QR)
+  expires_in: 900         # срок счёта в секундах (для текста и переиспользования)
+  poll_interval: 10       # как часто проверять оплату (сек). 0 — только вебхук
+  # base_url: https://app.platega.io
+  # return_url: https://t.me/your_bot
+  # failed_url: https://t.me/your_bot
+
 # ---------------------------------------------------------------------
 #  Боты. Добавляй сколько угодно — все работают одновременно.
 #
@@ -55,7 +68,7 @@ bots:
   - name: shop                     # короткое имя (латиницей), используется в API
     token: ${SHOP_BOT_TOKEN}       # токен от @BotFather
     mode: managed
-    payments: [stars, crypto]      # какие способы оплаты включены
+    payments: [sbp, stars, crypto] # какие способы оплаты включены
     welcome: "👋 Привет! Здесь можно купить доступ в закрытый канал и гайды."
     support: "По вопросам оплаты пиши @your_support"
     # admins: [987654321]          # дополнительные админы только этого бота
@@ -67,6 +80,7 @@ bots:
         title: VIP-канал на месяц
         description: Доступ в закрытый канал с сигналами.
         price:
+          sbp: 490                 # цена по СБП (Platega, в platega.currency — RUB)
           stars: 500               # цена в Telegram Stars (целое число)
           crypto: 9.99             # цена в cryptobot.currency (USD)
         days: 30                   # подписка: через 30 дней доступ закроется, если не продлить.
@@ -106,12 +120,13 @@ bots:
     # run:                             # Platesh сам запустит код бота и перезапустит при падении
     #   command: python bot.py
     #   cwd: C:/bots/my_own_bot
-    payments: [stars, crypto]
+    payments: [sbp, stars, crypto]
     notify_url: https://example.com/payments/webhook
     products:
       - id: premium                # для пейволла: без оплаты бот не отвечает
         title: Премиум на месяц
         price:
+          sbp: 490
           stars: 200
           crypto: 3.99
         days: 30
