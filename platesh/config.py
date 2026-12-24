@@ -24,7 +24,8 @@ log = logging.getLogger(__name__)
 
 STARS = "stars"
 CRYPTO = "crypto"
-PAYMENT_METHODS = (STARS, CRYPTO)
+SBP = "sbp"
+PAYMENT_METHODS = (STARS, CRYPTO, SBP)
 MODES = ("managed", "external")
 
 # Фиатные валюты, в которых Crypto Pay умеет выставлять счёт (покупатель платит любой
@@ -66,6 +67,22 @@ class CryptoConfig:
 
 
 @dataclass(frozen=True)
+class PlategaConfig:
+    merchant_id: str | None = None
+    secret: str | None = None
+    currency: str = "RUB"
+    payment_method: int = 2  # 2 = СБП (QR) в Platega
+    base_url: str = "https://app.platega.io"
+    expires_in: int = 900
+    return_url: str | None = None
+    failed_url: str | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.merchant_id and self.secret)
+
+
+@dataclass(frozen=True)
 class Delivery:
     text: str | None = None
     file: str | None = None
@@ -81,6 +98,7 @@ class Product:
     description: str = ""
     price_stars: int | None = None
     price_crypto: Decimal | None = None
+    price_sbp: Decimal | None = None
     delivery: Delivery = field(default_factory=Delivery)
     days: int | None = None  # срок доступа; None — навсегда
 
@@ -105,6 +123,7 @@ class BotConfig:
     admins: tuple[int, ...] = ()
     payments: tuple[str, ...] = PAYMENT_METHODS
     crypto: CryptoConfig = field(default_factory=CryptoConfig)
+    platega: PlategaConfig = field(default_factory=PlategaConfig)
     products: dict[str, Product] = field(default_factory=dict)
     texts: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_TEXTS))
     notify_url: str | None = None
@@ -128,7 +147,11 @@ class BotConfig:
     def method_enabled(self, method: str) -> bool:
         if method not in self.payments:
             return False
-        return method != CRYPTO or self.crypto.enabled
+        if method == CRYPTO:
+            return self.crypto.enabled
+        if method == SBP:
+            return self.platega.enabled
+        return True
 
     def crypto_assets(self) -> tuple[str, ...]:
         """Монеты, между которыми покупатель выбирает кнопками: только при цене в фиате (5 USD)."""
@@ -136,6 +159,8 @@ class BotConfig:
 
     def methods_for(self, product: Product) -> list[str]:
         methods = []
+        if product.price_sbp is not None and self.method_enabled(SBP):
+            methods.append(SBP)
         if product.price_stars is not None and self.method_enabled(STARS):
             methods.append(STARS)
         if product.price_crypto is not None and self.method_enabled(CRYPTO):
@@ -147,6 +172,8 @@ class BotConfig:
         for method in self.methods_for(product):
             if method == STARS:
                 parts.append(format_price(product.price_stars, "XTR"))
+            elif method == SBP:
+                parts.append(format_price(product.price_sbp, self.platega.currency))
             else:
                 parts.append(format_price(product.price_crypto, self.crypto.currency))
         return " / ".join(parts)
@@ -179,6 +206,7 @@ class Config:
     admins: tuple[int, ...] = ()
     server: ServerConfig = field(default_factory=ServerConfig)
     crypto_poll_interval: float = 10.0
+    platega_poll_interval: float = 10.0
     log_level: str = "INFO"
     proxy: str | None = None  # auto (по умолчанию) | off | адрес прокси
 
@@ -342,6 +370,30 @@ def _crypto(data: dict[str, Any], where: str, base: CryptoConfig) -> CryptoConfi
     )
 
 
+def _platega(data: dict[str, Any], where: str, base: PlategaConfig) -> PlategaConfig:
+    data = _section(data, where)
+    merchant_id = _str(data, "merchant_id", where, default=base.merchant_id)
+    secret = _str(data, "secret", where, default=base.secret)
+    currency = (_str(data, "currency", where) or base.currency).upper()
+    payment_method = (
+        _int(data["payment_method"], f"{where}.payment_method", minimum=1)
+        if "payment_method" in data
+        else base.payment_method
+    )
+    base_url = _str(data, "base_url", where, default=base.base_url) or base.base_url
+    expires_in = _int(data["expires_in"], f"{where}.expires_in", minimum=60) if "expires_in" in data else base.expires_in
+    return PlategaConfig(
+        merchant_id=merchant_id,
+        secret=secret,
+        currency=currency,
+        payment_method=payment_method,
+        base_url=base_url,
+        expires_in=expires_in,
+        return_url=_str(data, "return_url", where, default=base.return_url),
+        failed_url=_str(data, "failed_url", where, default=base.failed_url),
+    )
+
+
 def _delivery(data: Any, where: str, base_dir: Path) -> Delivery:
     if isinstance(data, str):
         return Delivery(text=data)
@@ -373,14 +425,16 @@ def _product(data: Any, where: str, base_dir: Path) -> Product:
     price = _section(data.get("price"), f"{where}.price")
     stars = price.get("stars")
     crypto = price.get("crypto")
-    if stars in (None, "") and crypto in (None, ""):
-        raise ConfigError(f"{where}.price: укажи хотя бы одну цену — stars и/или crypto")
+    sbp = price.get("sbp") if price.get("sbp") not in (None, "") else price.get("platega")
+    if stars in (None, "") and crypto in (None, "") and sbp in (None, ""):
+        raise ConfigError(f"{where}.price: укажи хотя бы одну цену — stars, crypto и/или sbp")
     return Product(
         id=pid,
         title=_str(data, "title", where, required=True),
         description=_str(data, "description", where, default=""),
         price_stars=_int(stars, f"{where}.price.stars", minimum=1) if stars not in (None, "") else None,
         price_crypto=_decimal(crypto, f"{where}.price.crypto") if crypto not in (None, "") else None,
+        price_sbp=_decimal(sbp, f"{where}.price.sbp") if sbp not in (None, "") else None,
         delivery=_delivery(data.get("deliver"), f"{where}.deliver", base_dir),
         days=_int(data["days"], f"{where}.days", minimum=1) if data.get("days") not in (None, "") else None,
     )
@@ -439,7 +493,16 @@ def _bot_token(data: dict[str, Any], where: str, base_dir: Path) -> tuple[str, P
     return token, path
 
 
-def _bot(data: Any, where: str, *, admins: tuple[int, ...], crypto: CryptoConfig, notify_url: str | None, base_dir: Path) -> BotConfig:
+def _bot(
+    data: Any,
+    where: str,
+    *,
+    admins: tuple[int, ...],
+    crypto: CryptoConfig,
+    platega: PlategaConfig,
+    notify_url: str | None,
+    base_dir: Path,
+) -> BotConfig:
     data = _section(data, where)
     name = _str(data, "name", where, required=True)
     if not _ID_RE.match(name):
@@ -448,6 +511,7 @@ def _bot(data: Any, where: str, *, admins: tuple[int, ...], crypto: CryptoConfig
     mode = (_str(data, "mode", where) or "managed").lower()
     if mode not in MODES:
         raise ConfigError(f"{where}.mode: допустимо {', '.join(MODES)}")
+    payments_explicit = "payments" in data
     payments = tuple(m.lower() for m in _str_list(data.get("payments", list(PAYMENT_METHODS)), f"{where}.payments"))
     unknown = set(payments) - set(PAYMENT_METHODS)
     if unknown or not payments:
@@ -456,6 +520,9 @@ def _bot(data: Any, where: str, *, admins: tuple[int, ...], crypto: CryptoConfig
     bot_crypto = _crypto(data.get("cryptobot"), f"{where}.cryptobot", crypto)
     if CRYPTO in payments and not bot_crypto.enabled:
         log.warning("%s: оплата криптой включена, но токен CryptoBot не задан — способ будет скрыт", where)
+    bot_platega = _platega(data.get("platega"), f"{where}.platega", platega)
+    if payments_explicit and SBP in payments and not bot_platega.enabled:
+        log.warning("%s: оплата СБП (Platega) включена, но merchant_id/secret не заданы — способ будет скрыт", where)
 
     products: dict[str, Product] = {}
     raw_products = data.get("products") or []
@@ -488,6 +555,7 @@ def _bot(data: Any, where: str, *, admins: tuple[int, ...], crypto: CryptoConfig
         admins=bot_admins,
         payments=payments,
         crypto=bot_crypto,
+        platega=bot_platega,
         products=products,
         texts=texts,
         notify_url=_str(data, "notify_url", where, default=notify_url),
@@ -519,6 +587,13 @@ def parse_config(raw: Any, base_dir: Path) -> Config:
     except (TypeError, ValueError):
         raise ConfigError("cryptobot.poll_interval: ожидается число секунд (0 — отключить опрос)") from None
 
+    platega_data = _section(data.get("platega"), "platega")
+    platega = _platega(platega_data, "platega", PlategaConfig())
+    try:
+        platega_poll = float(platega_data.get("poll_interval", 10) or 0)
+    except (TypeError, ValueError):
+        raise ConfigError("platega.poll_interval: ожидается число секунд (0 — отключить опрос)") from None
+
     raw_bots = data.get("bots")
     if not isinstance(raw_bots, list) or not raw_bots:
         raise ConfigError("bots: добавь хотя бы одного бота")
@@ -527,7 +602,15 @@ def parse_config(raw: Any, base_dir: Path) -> Config:
         if isinstance(raw, dict) and not raw.get("token") and not raw.get("token_from"):
             log.warning("bots[%s]: токен не задан — бот «%s» пропущен", i, raw.get("name", i))
             continue
-        bot = _bot(raw, f"bots[{i}]", admins=admins, crypto=crypto, notify_url=_str(data, "notify_url", "config"), base_dir=base_dir)
+        bot = _bot(
+            raw,
+            f"bots[{i}]",
+            admins=admins,
+            crypto=crypto,
+            platega=platega,
+            notify_url=_str(data, "notify_url", "config"),
+            base_dir=base_dir,
+        )
         if any(b.name == bot.name for b in bots):
             raise ConfigError(f"bots: повторяется имя «{bot.name}»")
         if any(b.token == bot.token for b in bots):
@@ -550,6 +633,7 @@ def parse_config(raw: Any, base_dir: Path) -> Config:
         admins=admins,
         server=server,
         crypto_poll_interval=poll,
+        platega_poll_interval=platega_poll,
         log_level=(_str(data, "log_level", "config", default="INFO")).upper(),
         proxy=_str(data, "proxy", "config"),
     )
