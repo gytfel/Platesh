@@ -1,4 +1,4 @@
-"""Ядро: создание счетов Stars/CryptoBot, приём оплат, выдача покупок, возвраты."""
+"""Ядро: создание счетов Stars/CryptoBot/Platega (СБП), приём оплат, выдача покупок, возвраты."""
 
 from __future__ import annotations
 
@@ -13,12 +13,13 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, User
 
 from .access import AccessService
-from .config import CRYPTO, FIAT_CURRENCIES, STARS, Config, Product
+from .config import CRYPTO, FIAT_CURRENCIES, SBP, STARS, Config, Product
 from .cryptopay import CryptoPayClient, CryptoPayError, invoice_url, verify_signature
 from .db import Database
 from .delivery import deliver
 from .models import EXPIRED, FAILED, PAID, PENDING, REFUNDED, Invoice, parse_payload
 from .notifier import Notifier
+from .platega import PlategaClient, PlategaError, extract_pay_url, extract_transaction_id, verify_headers
 from .texts import asset_name, format_amount
 
 if TYPE_CHECKING:
@@ -28,8 +29,9 @@ log = logging.getLogger(__name__)
 
 STARS_CURRENCY = "XTR"
 STARS_REUSE_WINDOW = 3600
-# Не переиспользуем крипто-счёт, если до его истечения осталось меньше 5 минут.
+# Не переиспользуем крипто/СБП-счёт, если до его истечения осталось меньше запаса.
 CRYPTO_REUSE_MARGIN = 300
+SBP_REUSE_MARGIN = 60
 KNOWN_USERS_LIMIT = 100_000
 
 
@@ -41,6 +43,12 @@ def new_invoice_id() -> str:
     return secrets.token_hex(6)
 
 
+def _inline_btn(text: str, *, style: str | None = None, **kwargs: Any) -> InlineKeyboardButton:
+    fields = getattr(InlineKeyboardButton, "model_fields", {})
+    extra = {"style": style} if style and "style" in fields else {}
+    return InlineKeyboardButton(text=text, **kwargs, **extra)
+
+
 class PaymentService:
     def __init__(
         self,
@@ -50,6 +58,7 @@ class PaymentService:
         notifier: Notifier,
         *,
         crypto_factory: Callable[..., CryptoPayClient] = CryptoPayClient,
+        platega_factory: Callable[..., PlategaClient] = PlategaClient,
     ) -> None:
         self.cfg = cfg
         self.db = db
@@ -58,10 +67,12 @@ class PaymentService:
         self.access = AccessService(db, registry, notifier)
         self.proxy = cfg.proxy_url
         self._crypto_factory = crypto_factory
+        self._platega_factory = platega_factory
         self._crypto: dict[tuple[str, bool], CryptoPayClient] = {}
+        self._platega: dict[tuple[str, str, str], PlategaClient] = {}
         self._known_users: dict[tuple[str, int], tuple[str | None, str | None]] = {}
 
-    # ------------------------------------------------------------------ crypto clients
+    # ------------------------------------------------------------------ crypto / platega clients
 
     def crypto(self, rt: BotRuntime) -> CryptoPayClient:
         c = rt.cfg.crypto
@@ -78,8 +89,27 @@ class PaymentService:
                 self.crypto(rt)
         return list(self._crypto.values())
 
+    def platega(self, rt: BotRuntime) -> PlategaClient:
+        p = rt.cfg.platega
+        if not p.enabled:
+            raise PaymentError(rt.cfg.text("method_unavailable"))
+        key = (p.merchant_id, p.secret, p.base_url.rstrip("/"))
+        if key not in self._platega:
+            self._platega[key] = self._platega_factory(
+                p.merchant_id, p.secret, base_url=p.base_url, proxy=self.proxy
+            )
+        return self._platega[key]
+
+    def platega_clients(self) -> list[PlategaClient]:
+        for rt in self.registry.all():
+            if rt.cfg.platega.enabled:
+                self.platega(rt)
+        return list(self._platega.values())
+
     async def close(self) -> None:
         for client in self._crypto.values():
+            await client.close()
+        for client in self._platega.values():
             await client.close()
 
     # ------------------------------------------------------------------ users
@@ -128,7 +158,12 @@ class PaymentService:
         if product is not None:
             if method not in cfg.methods_for(product):
                 raise PaymentError(cfg.text("method_unavailable"))
-            amount = product.price_stars if method == STARS else product.price_crypto
+            if method == STARS:
+                amount = product.price_stars
+            elif method == SBP:
+                amount = product.price_sbp
+            else:
+                amount = product.price_crypto
             title, description = product.title, product.description
         elif amount is None or not title:
             raise PaymentError("Укажи product_id или amount и title")
@@ -143,11 +178,18 @@ class PaymentService:
             if value != value.to_integral_value():
                 raise PaymentError("Сумма в Stars должна быть целым числом")
             currency = STARS_CURRENCY
+        elif method == SBP:
+            currency = (currency or cfg.platega.currency).upper()
         else:
             currency = (currency or cfg.crypto.currency).upper()
 
         if reuse and product is not None and user_id is not None and asset is None:
-            window = STARS_REUSE_WINDOW if method == STARS else cfg.crypto.expires_in - CRYPTO_REUSE_MARGIN
+            if method == STARS:
+                window = STARS_REUSE_WINDOW
+            elif method == SBP:
+                window = max(60, cfg.platega.expires_in - SBP_REUSE_MARGIN)
+            else:
+                window = cfg.crypto.expires_in - CRYPTO_REUSE_MARGIN
             existing = await self.db.find_reusable(rt.name, user_id, product.id, method, int(time.time()) - window)
             if existing is not None and (method == STARS or existing.pay_url):
                 return existing
@@ -170,6 +212,21 @@ class PaymentService:
             if method == STARS:
                 if stars_link:
                     inv.pay_url = await rt.bot.create_invoice_link(**self._stars_invoice_args(inv))
+            elif method == SBP:
+                p = cfg.platega
+                data = await self.platega(rt).create_transaction(
+                    value,
+                    currency=currency,
+                    payment_method=p.payment_method,
+                    description=title,
+                    payload=inv.tg_payload,
+                    return_url=p.return_url or rt.link,
+                    failed_url=p.failed_url or rt.link,
+                )
+                inv.external_id = extract_transaction_id(data)
+                inv.pay_url = extract_pay_url(data)
+                if not inv.external_id or not inv.pay_url:
+                    raise PlategaError("createTransaction", None, "ответ Platega без id или ссылки оплаты")
             else:
                 c = cfg.crypto
                 data = await self.crypto(rt).create_invoice(
@@ -184,7 +241,7 @@ class PaymentService:
                 )
                 inv.external_id = str(data["invoice_id"])
                 inv.pay_url = invoice_url(data)
-        except (TelegramAPIError, CryptoPayError, OSError, KeyError) as exc:
+        except (TelegramAPIError, CryptoPayError, PlategaError, OSError, KeyError) as exc:
             log.error("Бот «%s»: не удалось создать счёт %s (%s): %s", rt.name, inv.id, method, exc)
             await self.db.set_status(inv.id, FAILED, expected=PENDING)
             raise PaymentError(cfg.text("payment_error")) from exc
@@ -206,14 +263,26 @@ class PaymentService:
         }
 
     async def send_invoice(self, rt: BotRuntime, inv: Invoice, chat_id: int, asset: str | None = None) -> None:
-        """Отправляет счёт в чат: нативный счёт Stars или сообщение с кнопкой оплаты CryptoBot."""
+        """Отправляет счёт в чат: нативный Stars, ссылка CryptoBot или ссылка СБП (Platega)."""
         if inv.method == STARS:
             await rt.bot.send_invoice(chat_id, **self._stars_invoice_args(inv))
             return
-        rows = [[InlineKeyboardButton(text=rt.cfg.text("crypto_pay_button"), url=inv.pay_url)]]
+        if inv.method == SBP:
+            rows = [[_inline_btn(text=rt.cfg.text("sbp_pay_button"), url=inv.pay_url, style="success")]]
+            if rt.cfg.managed:
+                rows.append([_inline_btn(text=rt.cfg.text("check_button"), callback_data=f"chk:{inv.id}")])
+            text = rt.cfg.text(
+                "sbp_invoice",
+                amount=format_amount(inv.amount),
+                currency="₽" if inv.currency == "RUB" else inv.currency,
+                minutes=max(1, rt.cfg.platega.expires_in // 60),
+            )
+            await rt.bot.send_message(chat_id, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            return
+        rows = [[_inline_btn(text=rt.cfg.text("crypto_pay_button"), url=inv.pay_url, style="primary")]]
         if rt.cfg.managed:
             # Кнопку «проверить» обрабатывает Platesh, поэтому только у ботов, которые он запускает.
-            rows.append([InlineKeyboardButton(text=rt.cfg.text("check_button"), callback_data=f"chk:{inv.id}")])
+            rows.append([_inline_btn(text=rt.cfg.text("check_button"), callback_data=f"chk:{inv.id}")])
         text = rt.cfg.text(
             "crypto_invoice",
             amount=format_amount(inv.amount),
@@ -312,10 +381,51 @@ class PaymentService:
         elif status == "expired":
             await self.db.set_status(inv.id, EXPIRED, expected=PENDING)
 
+    # ------------------------------------------------------------------ Platega (СБП)
+
+    async def _apply_platega_status(self, rt: BotRuntime, inv: Invoice, data: dict[str, Any]) -> None:
+        status = str(data.get("status") or "").upper()
+        if status in ("CONFIRMED", "SUCCESS", "PAID"):
+            details = data.get("paymentDetails") if isinstance(data.get("paymentDetails"), dict) else data
+            paid_amt = details.get("amount")
+            paid_cur = details.get("currency")
+            if paid_cur is not None and str(paid_cur).upper() != inv.currency.upper():
+                log.warning("Platega: несовпадение валюты для счёта %s (%s != %s)", inv.id, paid_cur, inv.currency)
+                return
+            if paid_amt is not None:
+                try:
+                    if Decimal(str(paid_amt)) < inv.amount:
+                        log.warning("Platega: неполная оплата для счёта %s (%s < %s)", inv.id, paid_amt, inv.amount)
+                        return
+                except (InvalidOperation, ValueError):
+                    log.warning("Platega: некорректная сумма для счёта %s: %r", inv.id, paid_amt)
+                    return
+            charge_id = extract_transaction_id(data) or inv.external_id or inv.id
+            paid = await self.db.mark_paid(
+                inv.id,
+                charge_id=charge_id,
+                paid_asset=str(paid_cur).upper() if paid_cur else inv.currency,
+                paid_amount=format_amount(paid_amt) if paid_amt is not None else format_amount(inv.amount),
+            )
+            if paid:
+                await self._on_paid(rt, await self.db.get_invoice(inv.id))
+        elif status in ("CANCELED", "CANCELLED", "EXPIRED", "FAILED", "CHARGEBACKED"):
+            await self.db.set_status(inv.id, EXPIRED, expected=PENDING)
+
     async def refresh(self, inv: Invoice) -> Invoice:
-        """Сразу проверяет статус крипто-счёта в CryptoBot (кнопка «Проверить оплату»)."""
+        """Сразу проверяет статус счёта (CryptoBot или Platega СБП)."""
         rt = self.registry.get(inv.bot)
-        if rt is None or inv.method != CRYPTO or inv.status != PENDING or not inv.external_id:
+        if rt is None or inv.status != PENDING or not inv.external_id:
+            return inv
+        if inv.method == SBP:
+            try:
+                data = await self.platega(rt).get_transaction(inv.external_id)
+            except (PlategaError, OSError) as exc:
+                log.warning("Не удалось проверить СБП-счёт %s: %s", inv.id, exc)
+                return inv
+            await self._apply_platega_status(rt, inv, data)
+            return await self.db.get_invoice(inv.id) or inv
+        if inv.method != CRYPTO:
             return inv
         try:
             items = await self.crypto(rt).get_invoices([inv.external_id])
@@ -348,6 +458,19 @@ class PaymentService:
                 if item is not None:
                     await self._apply_crypto_status(rt, inv, item)
 
+    async def poll_platega(self) -> None:
+        """Опрашивает Platega по всем ожидающим СБП-счетам (работает и без вебхука)."""
+        for inv in await self.db.pending_sbp():
+            rt = self.registry.get(inv.bot)
+            if rt is None or not rt.cfg.platega.enabled or not inv.external_id:
+                continue
+            try:
+                data = await self.platega(rt).get_transaction(inv.external_id)
+            except (PlategaError, OSError) as exc:
+                log.warning("Опрос Platega не удался для счёта %s: %s", inv.id, exc)
+                continue
+            await self._apply_platega_status(rt, inv, data)
+
     async def handle_crypto_webhook(self, body: bytes, signature: str | None) -> bool:
         """Обработка вебхука CryptoBot. False — подпись не подошла ни к одному токену."""
         signer = next((c for c in self.crypto_clients() if verify_signature(c.token, body, signature)), None)
@@ -375,12 +498,45 @@ class PaymentService:
         await self._apply_crypto_status(rt, inv, item)
         return True
 
+    async def handle_platega_webhook(
+        self, body: bytes, given_merchant_id: str | None, given_secret: str | None
+    ) -> bool:
+        """Обработка вебхука Platega. False — заголовки X-MerchantId/X-Secret не подошли."""
+        signer = next(
+            (c for c in self.platega_clients() if verify_headers(c.merchant_id, c.secret, given_merchant_id, given_secret)),
+            None,
+        )
+        if signer is None:
+            return False
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return True
+        if not isinstance(data, dict):
+            return True
+        external_id = extract_transaction_id(data)
+        inv_id = parse_payload(data.get("payload"))
+        inv = await self.db.get_invoice(inv_id) if inv_id else None
+        if inv is None and external_id:
+            inv = await self.db.find_by_external(SBP, external_id)
+        if inv is None or inv.method != SBP or (external_id and inv.external_id != external_id):
+            log.warning("Вебхук Platega: неизвестный счёт %s", external_id)
+            return True
+        rt = self.registry.get(inv.bot)
+        if rt is None or not rt.cfg.platega.enabled or self.platega(rt) is not signer:
+            log.warning("Вебхук Platega: счёт %s подписан чужим ключом", inv.id)
+            return True
+        await self._apply_platega_status(rt, inv, data)
+        return True
+
     # ------------------------------------------------------------------ refunds
 
     async def refund(self, inv: Invoice) -> Invoice:
         if inv.status != PAID:
             raise PaymentError("Вернуть можно только оплаченный счёт")
         if inv.method != STARS:
+            if inv.method == SBP:
+                raise PaymentError("Автовозврат доступен только для Stars. Платежи СБП верни вручную в кабинете Platega")
             raise PaymentError("Автовозврат доступен только для Stars. Крипту верни вручную через @CryptoBot")
         rt = self.registry.get(inv.bot)
         if rt is None:
