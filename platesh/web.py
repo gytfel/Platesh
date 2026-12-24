@@ -1,4 +1,4 @@
-"""HTTP API Platesh и приём вебхуков CryptoBot."""
+"""HTTP API Platesh и приём вебхуков CryptoBot и Platega."""
 
 from __future__ import annotations
 
@@ -157,6 +157,7 @@ def create_app(cfg: Config, registry: BotRegistry, payments: PaymentService) -> 
                 "payments": [m for m in PAYMENT_METHODS if rt.cfg.method_enabled(m)],
                 "crypto_currency": rt.cfg.crypto.currency,
                 "crypto_assets": list(rt.cfg.crypto_assets()),  # монеты на выбор при цене в фиате
+                "sbp_currency": rt.cfg.platega.currency,
                 "products": [
                     {
                         "id": p.id,
@@ -164,6 +165,7 @@ def create_app(cfg: Config, registry: BotRegistry, payments: PaymentService) -> 
                         "description": p.description,
                         "price_stars": p.price_stars,
                         "price_crypto": format_amount(p.price_crypto) if p.price_crypto is not None else None,
+                        "price_sbp": format_amount(p.price_sbp) if p.price_sbp is not None else None,
                         "days": p.days,
                         "chat_id": p.chat_id,
                     }
@@ -177,7 +179,7 @@ def create_app(cfg: Config, registry: BotRegistry, payments: PaymentService) -> 
         rt = get_bot(request, data.get("bot"))
         method = data.get("method")
         if method not in PAYMENT_METHODS:
-            raise ApiError(400, "method: stars или crypto")
+            raise ApiError(400, f"method: {', '.join(PAYMENT_METHODS)}")
         user_id = _int(data.get("user_id"), "user_id")
         send = bool(data.get("send", False))
         if send and user_id is None:
@@ -329,10 +331,23 @@ def create_app(cfg: Config, registry: BotRegistry, payments: PaymentService) -> 
             return fail(401, "bad signature")
         return ok(True)
 
+    async def platega_webhook(request: web.Request) -> web.Response:
+        body = await request.read()
+        ok_sig = await payments.handle_platega_webhook(
+            body,
+            request.headers.get("X-MerchantId"),
+            request.headers.get("X-Secret"),
+        )
+        if not ok_sig:
+            log.warning("Вебхук Platega с неверными заголовками от %s", request.remote)
+            return fail(401, "bad signature")
+        return ok(True)
+
     app = web.Application(middlewares=[errors_and_auth], client_max_size=256 * 1024)
     app.add_routes([
         web.get("/health", health),
         web.post("/webhooks/cryptobot", cryptobot_webhook),
+        web.post("/webhooks/platega", platega_webhook),
         web.get("/api/v1/bots", list_bots),
         web.post("/api/v1/invoices", create_invoice),
         web.get("/api/v1/invoices", list_invoices),
