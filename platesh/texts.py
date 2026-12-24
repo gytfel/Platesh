@@ -12,6 +12,7 @@ DEFAULT_TEXTS: dict[str, str] = {
     "product": "<b>{title}</b>\n\n{description}\n\nЦена: {price}",
     "pay_stars": "⭐ Оплатить {amount} Stars",
     "pay_crypto": "💎 Оплатить криптой — {amount} {currency}",
+    "pay_sbp": "⚡ Оплатить по СБП — {amount} {currency}",
     "back": "« Назад",
     "crypto_invoice": (
         "💎 Счёт на <b>{amount} {currency}</b> создан.{pay_in}\n\n"
@@ -19,6 +20,13 @@ DEFAULT_TEXTS: dict[str, str] = {
         "Как только оплата пройдёт, я пришлю покупку автоматически.\n\n"
         "Счёт действителен {minutes} мин."
     ),
+    "sbp_invoice": (
+        "⚡ <b>Счёт СБП на {amount} {currency} создан</b>\n\n"
+        "<blockquote>Нажмите кнопку ниже, чтобы оплатить через приложение вашего банка по СБП или QR-коду. "
+        "Доступ активируется автоматически сразу после подтверждения оплаты.</blockquote>\n\n"
+        "<i>Счёт действителен {minutes} мин.</i>"
+    ),
+    "sbp_pay_button": "⚡ Перейти к оплате СБП",
     "crypto_pay_in": "\nОплата в <b>{asset}</b>: сумму в монете CryptoBot посчитает по текущему курсу.",
     "crypto_pay_button": "💎 Оплатить",
     "choose_coin": (
@@ -51,7 +59,7 @@ DEFAULT_TEXTS: dict[str, str] = {
     "refunded": "↩️ Оплата по счёту «{title}» возвращена: {amount}.",
 }
 
-CURRENCY_SIGNS = {"XTR": "⭐"}
+CURRENCY_SIGNS = {"XTR": "⭐", "RUB": "₽"}
 # Монеты CryptoBot: название для людей и значок для кнопок.
 ASSET_NAMES = {"SOL": "Solana", "BTC": "Bitcoin", "ETH": "Ethereum", "TRX": "TRON", "LTC": "Litecoin"}
 ASSET_ICONS = {"TON": "💎", "USDT": "💵", "USDC": "💵", "SOL": "◎", "BTC": "₿", "ETH": "Ξ"}
