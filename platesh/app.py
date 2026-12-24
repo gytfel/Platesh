@@ -1,4 +1,4 @@
-"""Сборка и запуск: боты (polling), HTTP API, опрос CryptoBot."""
+"""Сборка и запуск: боты (polling), HTTP API, опрос CryptoBot и Platega."""
 
 from __future__ import annotations
 
@@ -37,6 +37,15 @@ async def crypto_poller(payments: PaymentService, interval: float) -> None:
             await payments.poll_crypto()
         except Exception:
             log.exception("Ошибка при опросе CryptoBot")
+        await asyncio.sleep(interval)
+
+
+async def platega_poller(payments: PaymentService, interval: float) -> None:
+    while True:
+        try:
+            await payments.poll_platega()
+        except Exception:
+            log.exception("Ошибка при опросе Platega (СБП)")
         await asyncio.sleep(interval)
 
 
@@ -89,7 +98,7 @@ async def run(cfg: Config) -> None:
     db = await Database.open(cfg.database)
     proxy = cfg.proxy_url
     if proxy:
-        log.info("Связь с Telegram и CryptoBot — через прокси %s", mask_proxy(proxy))
+        log.info("Связь с Telegram и платёжными шлюзами — через прокси %s", mask_proxy(proxy))
     registry = await BotRegistry.connect(cfg.bots, proxy=proxy)
     if not registry.all():
         await db.close()
@@ -107,7 +116,10 @@ async def run(cfg: Config) -> None:
             runner = web.AppRunner(create_app(cfg, registry, payments), access_log=None)
             await runner.setup()
             await web.TCPSite(runner, cfg.server.host, cfg.server.port).start()
-            log.info("HTTP API: http://%s:%s (вебхук CryptoBot: /webhooks/cryptobot)", cfg.server.host, cfg.server.port)
+            log.info(
+                "HTTP API: http://%s:%s (вебхуки: /webhooks/cryptobot, /webhooks/platega)",
+                cfg.server.host, cfg.server.port,
+            )
             if not cfg.server.api_key:
                 log.warning("server.api_key не задан — главный ключ API отключён")
             for name in weak_keys(cfg):
@@ -115,6 +127,8 @@ async def run(cfg: Config) -> None:
 
         if cfg.crypto_poll_interval > 0 and payments.crypto_clients():
             tasks.append(asyncio.create_task(crypto_poller(payments, cfg.crypto_poll_interval)))
+        if cfg.platega_poll_interval > 0 and payments.platega_clients():
+            tasks.append(asyncio.create_task(platega_poller(payments, cfg.platega_poll_interval)))
         tasks.append(asyncio.create_task(access_watcher(payments)))
         await check_chats(registry, payments, notifier)
         # Код external-ботов (run: в config.yaml) — после HTTP API, чтобы им было к чему подключаться.
